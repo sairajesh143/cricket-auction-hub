@@ -15,6 +15,7 @@ import {
   orderBy,
   query,
   writeBatch,
+  runTransaction,
 } from "firebase/firestore";
 import { auth, db } from "@/lib/firebase";
 import {
@@ -31,7 +32,13 @@ const oswald = Oswald({
   weight: ["600", "700"],
 });
 
-type AdminTab = "teams" | "players" | "trading" | "playing11" | "notices";
+type AdminTab =
+  | "teams"
+  | "players"
+  | "unsold"
+  | "trading"
+  | "playing11"
+  | "notices";
 type AuctionType = "super_mega" | "mini" | "mega";
 type PhaseSubmissionStatus = "submitted" | "confirmed";
 
@@ -64,7 +71,71 @@ type ExtendedSettings = AuctionSettings & {
   p11AutoCleanedEndIso?: string;
   selectedPlaying11TeamId?: string;
   selectedPlaying11TeamName?: string;
+  unsoldWindowOpen?: boolean;
+  unsoldWindowUpdatedAt?: number;
 };
+
+interface UnsoldPlayerRecord {
+  id: string;
+  name: string;
+  role: PlayerRole;
+  country: string;
+  isOverseas: boolean;
+  basePriceCr: number;
+  status: "unsold" | "sold";
+  createdAt: number;
+  soldToTeamId?: string;
+  soldToTeamName?: string;
+  soldToTeamShortName?: string;
+  soldPriceCr?: number;
+  soldAt?: number;
+}
+
+interface UnsoldBidRequest {
+  id: string;
+  playerId: string;
+  playerName: string;
+  teamId: string;
+  teamName: string;
+  teamShortName?: string;
+  bidAmountCr: number;
+  status?: "pending" | "won" | "lost" | "rejected";
+  createdAt: number;
+  updatedAt?: number;
+}
+
+interface UnsoldTiebreakerBid {
+  teamId: string;
+  teamName: string;
+  teamShortName?: string;
+  amountCr: number;
+  updatedAt: number;
+}
+
+interface UnsoldTiebreaker {
+  playerId: string;
+  playerName: string;
+  role: PlayerRole;
+  country: string;
+  isOverseas: boolean;
+  basePriceCr: number;
+  tiedAmountCr: number;
+  contenderTeamIds: string[];
+  contenderTeams: {
+    teamId: string;
+    teamName: string;
+    teamShortName?: string;
+  }[];
+  round: number;
+  status: "active" | "resolved";
+  startedAt: number;
+  endsAt: number;
+  bids: Record<string, UnsoldTiebreakerBid>;
+  winnerTeamId?: string;
+  winnerTeamName?: string;
+  winningAmountCr?: number;
+  resolvedAt?: number;
+}
 
 interface AuctionSubmissionRecord {
   teamId: string;
@@ -208,6 +279,8 @@ const DEFAULT_SETTINGS: ExtendedSettings = {
   p11AutoCleanedEndIso: "",
   selectedPlaying11TeamId: "",
   selectedPlaying11TeamName: "",
+  unsoldWindowOpen: false,
+  unsoldWindowUpdatedAt: 0,
 };
 
 const ROLE_LIST: PlayerRole[] = [
@@ -216,6 +289,8 @@ const ROLE_LIST: PlayerRole[] = [
   "All-Rounder",
   "Wicketkeeper",
 ];
+
+const TIEBREAKER_DURATION_MS = 15000;
 
 const formatDateTime = (iso: string) => {
   if (!iso) return "";
@@ -287,15 +362,36 @@ export default function AdminPage() {
   const [copiedTeamId, setCopiedTeamId] = useState<string | null>(null);
   const [signingOut, setSigningOut] = useState(false);
 
-  // Auction Cycle Controller state
+  // Unsold Players Window state
+  const [unsoldPlayers, setUnsoldPlayers] = useState<UnsoldPlayerRecord[]>([]);
+  const [unsoldRequests, setUnsoldRequests] = useState<UnsoldBidRequest[]>([]);
+  const [unsoldTiebreakers, setUnsoldTiebreakers] = useState<UnsoldTiebreaker[]>(
+    []
+  );
+  const [unsoldName, setUnsoldName] = useState("");
+  const [unsoldRole, setUnsoldRole] = useState<PlayerRole>("Batsman");
+  const [unsoldCountry, setUnsoldCountry] = useState("India");
+  const [unsoldBasePrice, setUnsoldBasePrice] = useState("1");
+  const [isFinalizingUnsold, setIsFinalizingUnsold] = useState(false);
+  const [resolvingTieId, setResolvingTieId] = useState<string | null>(null);
+  const [unsoldFilter, setUnsoldFilter] = useState<"ALL" | "unsold" | "sold">(
+    "ALL"
+  );
+  const [unsoldRoleFilter, setUnsoldRoleFilter] = useState<PlayerRole | "ALL">(
+    "ALL"
+  );
+
+  // Auction Cycle Controller state (unselected until admin clicks)
   const [pendingAuctionType, setPendingAuctionType] =
-    useState<AuctionType>("super_mega");
+    useState<AuctionType | null>(null);
+  const hasManuallyPickedTypeRef = useRef(false);
   const [phaseStartIso, setPhaseStartIso] = useState("");
   const [phaseEndIso, setPhaseEndIso] = useState("");
   const [isApplyingMode, setIsApplyingMode] = useState(false);
   const autoExpiredNoticeRef = useRef<string>("");
   const autoExpiredTradeNoticeRef = useRef<string>("");
   const autoExpiredP11NoticeRef = useRef<string>("");
+  const resolvingTieGuardRef = useRef<Set<string>>(new Set());
 
   // Create Team form
   const [teamName, setTeamName] = useState("");
@@ -335,6 +431,10 @@ export default function AdminPage() {
 
   const activeAuctionType: AuctionType = settings.auctionType ?? "super_mega";
   const activeMeta = AUCTION_META[activeAuctionType];
+  const validAuctionSubmissions = auctionSubmissions.filter((sub) =>
+    teams.some((t) => t.id === sub.teamId)
+  );
+  const isUnsoldWindowOpen = Boolean(settings.unsoldWindowOpen);
 
   const handleSignOut = async () => {
     setSigningOut(true);
@@ -403,12 +503,68 @@ export default function AdminPage() {
           ...(snap.data() as ExtendedSettings),
         };
         setSettings(merged);
-        setPendingAuctionType(merged.auctionType ?? "super_mega");
+        if (!hasManuallyPickedTypeRef.current) {
+          setPendingAuctionType(null);
+        }
         setPhaseStartIso(merged.auctionPhaseStartIso ?? "");
         setPhaseEndIso(merged.auctionPhaseEndIso ?? "");
         setNoticeLink((prev) => (prev ? prev : merged.auctionLink || ""));
       }
     });
+
+    const unsubUnsoldPlayers = onSnapshot(
+      query(collection(db, "unsoldPlayers"), orderBy("createdAt", "desc")),
+      (snap) => {
+        setUnsoldPlayers(
+          snap.docs.map((d) => ({ id: d.id, ...d.data() } as UnsoldPlayerRecord))
+        );
+      }
+    );
+
+    const unsubUnsoldRequests = onSnapshot(
+      query(collection(db, "unsoldRequests"), orderBy("bidAmountCr", "desc")),
+      (snap) => {
+        setUnsoldRequests(
+          snap.docs.map((d) => ({ id: d.id, ...d.data() } as UnsoldBidRequest))
+        );
+      }
+    );
+
+    const unsubTiebreakers = onSnapshot(
+      collection(db, "unsoldTiebreakers"),
+      (snap) => {
+        const rows = snap.docs.map((d) => {
+          const data = d.data() as Partial<UnsoldTiebreaker>;
+          return {
+            playerId: data.playerId ?? d.id,
+            playerName: data.playerName ?? "",
+            role: data.role ?? "Batsman",
+            country: data.country ?? "India",
+            isOverseas: Boolean(data.isOverseas),
+            basePriceCr: Number(data.basePriceCr ?? 0),
+            tiedAmountCr: Number(data.tiedAmountCr ?? 0),
+            contenderTeamIds: Array.isArray(data.contenderTeamIds)
+              ? data.contenderTeamIds
+              : [],
+            contenderTeams: Array.isArray(data.contenderTeams)
+              ? data.contenderTeams
+              : [],
+            round: Number(data.round ?? 1),
+            status: data.status ?? "active",
+            startedAt: Number(data.startedAt ?? 0),
+            endsAt: Number(data.endsAt ?? 0),
+            bids:
+              data.bids && typeof data.bids === "object" ? data.bids : {},
+            winnerTeamId: data.winnerTeamId,
+            winnerTeamName: data.winnerTeamName,
+            winningAmountCr: data.winningAmountCr,
+            resolvedAt: data.resolvedAt,
+          } as UnsoldTiebreaker;
+        });
+        rows.sort((a, b) => b.startedAt - a.startedAt);
+        setUnsoldTiebreakers(rows);
+      }
+    );
 
     const unsubP11 = onSnapshot(collection(db, "playing11"), (snap) => {
       const rows = snap.docs.map((d) => {
@@ -485,6 +641,9 @@ export default function AdminPage() {
       unsubAuth();
       unsubTeams();
       unsubSettings();
+      unsubUnsoldPlayers();
+      unsubUnsoldRequests();
+      unsubTiebreakers();
       unsubP11();
       unsubP11History();
       unsubAuctionSubs();
@@ -627,7 +786,7 @@ export default function AdminPage() {
 
       const settledPurseByTeam = new Map<string, number>();
 
-      for (const sub of auctionSubmissions) {
+      for (const sub of validAuctionSubmissions) {
         const team = teams.find((t) => t.id === sub.teamId);
         let settledPurse = sub.remainingPurseAfter;
         if (!sub.purseSettled && sub.refundedCr > 0 && team) {
@@ -654,7 +813,7 @@ export default function AdminPage() {
         );
       }
 
-      if (auctionSubmissions.length > 0) {
+      if (validAuctionSubmissions.length > 0) {
         const mode: "mini" | "mega" =
           activeAuctionType === "mega" ? "mega" : "mini";
         const sessionKey = `${mode}_${settings.auctionPhaseStartIso || now}_${endIsoKey}`;
@@ -667,7 +826,10 @@ export default function AdminPage() {
           startIso: settings.auctionPhaseStartIso || "",
           endIso: endIsoKey,
           endedAt: now,
-          teams: buildSnapshotTeams(auctionSubmissions, settledPurseByTeam),
+          teams: buildSnapshotTeams(
+            validAuctionSubmissions,
+            settledPurseByTeam
+          ),
         });
       }
 
@@ -689,7 +851,7 @@ export default function AdminPage() {
     settings.auctionPhaseAutoCleanedEndIso,
     activeAuctionType,
     activeMeta.label,
-    auctionSubmissions,
+    validAuctionSubmissions,
     teams,
     notices,
   ]);
@@ -717,7 +879,6 @@ export default function AdminPage() {
       !settings.tradeFrozen
   );
 
-  // Auto-remove Trading notice once Trading Control Room time ends
   useEffect(() => {
     if (!isTradeActive || !tradeExpired) return;
     const endKey = settings.tradeEndIso || "";
@@ -738,7 +899,12 @@ export default function AdminPage() {
     };
 
     void cleanupExpiredTrade();
-  }, [isTradeActive, tradeExpired, settings.tradeEndIso, settings.tradeAutoCleanedEndIso]);
+  }, [
+    isTradeActive,
+    tradeExpired,
+    settings.tradeEndIso,
+    settings.tradeAutoCleanedEndIso,
+  ]);
 
   const p11StartIso = settings.p11StartIso ?? "";
   const p11EndIso = settings.p11EndIso ?? "";
@@ -757,7 +923,6 @@ export default function AdminPage() {
       !settings.p11Frozen
   );
 
-  // Auto-remove Playing 11 notice once Playing 11 Control Room time ends
   useEffect(() => {
     if (!isP11Active || !p11Expired) return;
     const endKey = p11EndIso || "";
@@ -779,6 +944,226 @@ export default function AdminPage() {
 
     void cleanupExpiredP11();
   }, [isP11Active, p11Expired, p11EndIso, settings.p11AutoCleanedEndIso]);
+
+  const resolveTiebreakerRound = async (tb: UnsoldTiebreaker) => {
+    const guardKey = `${tb.playerId}:${tb.round}:${tb.endsAt}`;
+    if (resolvingTieGuardRef.current.has(guardKey)) return;
+    resolvingTieGuardRef.current.add(guardKey);
+    setResolvingTieId(tb.playerId);
+
+    const now = Date.now();
+    const tbRef = doc(db, "unsoldTiebreakers", tb.playerId);
+    const playerRef = doc(db, "unsoldPlayers", tb.playerId);
+
+    try {
+      const outcome = await runTransaction(db, async (tx) => {
+        const tbSnap = await tx.get(tbRef);
+        const playerSnap = await tx.get(playerRef);
+        if (!tbSnap.exists() || !playerSnap.exists()) {
+          return { type: "noop" as const };
+        }
+
+        const curTb = tbSnap.data() as UnsoldTiebreaker;
+        if (curTb.status !== "active") {
+          return { type: "noop" as const };
+        }
+        if (playerSnap.data().status === "sold") {
+          return { type: "noop" as const };
+        }
+
+        const validBids = Object.values(curTb.bids || {}).filter(
+          (b) =>
+            curTb.contenderTeamIds.includes(b.teamId) &&
+            Number(b.amountCr) > 0
+        );
+
+        if (validBids.length === 0) {
+          return {
+            type: "repeat_tie" as const,
+            round: Number(curTb.round || 1) + 1,
+            tiedAmountCr: curTb.tiedAmountCr,
+            contenderTeamIds: curTb.contenderTeamIds,
+            contenderTeams: curTb.contenderTeams,
+          };
+        }
+
+        const maxAmt = Math.max(...validBids.map((b) => Number(b.amountCr)));
+        const leaders = validBids.filter((b) => Number(b.amountCr) === maxAmt);
+
+        if (leaders.length > 1) {
+          const leaderIds = leaders.map((l) => l.teamId);
+          const leaderMeta = curTb.contenderTeams.filter((c) =>
+            leaderIds.includes(c.teamId)
+          );
+          return {
+            type: "repeat_tie" as const,
+            round: Number(curTb.round || 1) + 1,
+            tiedAmountCr: maxAmt,
+            contenderTeamIds: leaderIds,
+            contenderTeams: leaderMeta,
+          };
+        }
+
+        const winner = leaders[0];
+        const teamRef = doc(db, "teams", winner.teamId);
+        const teamSnap = await tx.get(teamRef);
+        if (!teamSnap.exists()) {
+          return { type: "noop" as const };
+        }
+
+        const teamData = teamSnap.data() as TeamWithBrand;
+        const currentPlayers = Array.isArray(teamData.players)
+          ? teamData.players
+          : [];
+        const currentPurse = Number(teamData.remainingPurse ?? 0);
+        const totalPurse = Number(teamData.totalPurse ?? 200);
+        const currentOverseas = currentPlayers.filter(
+          (pl) => pl.isOverseas
+        ).length;
+
+        if (
+          currentPlayers.length >= 25 ||
+          (curTb.isOverseas && currentOverseas >= 8) ||
+          winner.amountCr < curTb.basePriceCr ||
+          winner.amountCr > currentPurse
+        ) {
+          return {
+            type: "repeat_tie" as const,
+            round: Number(curTb.round || 1) + 1,
+            tiedAmountCr: maxAmt,
+            contenderTeamIds: curTb.contenderTeamIds,
+            contenderTeams: curTb.contenderTeams,
+          };
+        }
+
+        const newPlayerEntry: Player = {
+          id: `unsold_${curTb.playerId}_${now}`,
+          name: curTb.playerName,
+          role: curTb.role,
+          country: curTb.country,
+          isOverseas: curTb.isOverseas,
+          priceCr: winner.amountCr,
+          addedAt: now,
+        };
+
+        const updatedPlayers = [...currentPlayers, newPlayerEntry];
+        const nextPurse = +(currentPurse - winner.amountCr).toFixed(2);
+
+        tx.update(teamRef, {
+          players: updatedPlayers,
+          remainingPurse: nextPurse,
+          totalPurse,
+        });
+
+        tx.update(playerRef, {
+          status: "sold",
+          soldToTeamId: winner.teamId,
+          soldToTeamName: teamData.name || winner.teamName,
+          soldToTeamShortName: teamData.shortName || "",
+          soldPriceCr: winner.amountCr,
+          soldAt: now,
+        });
+
+        tx.update(tbRef, {
+          status: "resolved",
+          winnerTeamId: winner.teamId,
+          winnerTeamName: teamData.name || winner.teamName,
+          winningAmountCr: winner.amountCr,
+          resolvedAt: now,
+        });
+
+        return {
+          type: "won" as const,
+          teamId: winner.teamId,
+          teamName: teamData.name || winner.teamName,
+          shortName: teamData.shortName || "",
+          logoUrl: teamData.logoUrl || "",
+          amountCr: winner.amountCr,
+          squadCount: updatedPlayers.length,
+          overseasCount: updatedPlayers.filter((pl) => pl.isOverseas).length,
+          remainingPurse: nextPurse,
+        };
+      });
+
+      if (outcome.type === "repeat_tie") {
+        await setDoc(
+          tbRef,
+          {
+            round: outcome.round,
+            tiedAmountCr: outcome.tiedAmountCr,
+            contenderTeamIds: outcome.contenderTeamIds,
+            contenderTeams: outcome.contenderTeams,
+            status: "active",
+            startedAt: now,
+            endsAt: now + TIEBREAKER_DURATION_MS,
+            bids: {},
+          },
+          { merge: true }
+        );
+        setStatusMsg(
+          `Tie again on ${tb.playerName} (${outcome.tiedAmountCr} Cr)! Round ${outcome.round} — 15s timer restarted.`
+        );
+      } else if (outcome.type === "won") {
+        const bidsForPlayer = unsoldRequests.filter(
+          (r) => r.playerId === tb.playerId
+        );
+        for (const req of bidsForPlayer) {
+          const isWinnerReq = req.teamId === outcome.teamId;
+          await updateDoc(doc(db, "unsoldRequests", req.id), {
+            status: isWinnerReq ? "won" : "lost",
+            ...(isWinnerReq
+              ? { bidAmountCr: outcome.amountCr, updatedAt: now }
+              : {}),
+          }).catch(() => {});
+        }
+
+        const teamLabel = outcome.shortName
+          ? `${outcome.teamName} (${outcome.shortName})`
+          : outcome.teamName;
+        await setDoc(doc(db, "notices", `unsold_sold_${tb.playerId}`), {
+          kind: "sold_player",
+          category: "Sold Out",
+          title: `SOLD OUT · ${tb.playerName} → ${teamLabel}`,
+          scheduleText: formatDateTime(new Date(now).toISOString()),
+          linkUrl: settings.auctionLink || "",
+          imageUrl: "",
+          playerName: tb.playerName,
+          playerRole: tb.role,
+          playerCountry: tb.country,
+          isOverseas: tb.isOverseas,
+          soldPriceCr: outcome.amountCr,
+          squadNumber: outcome.squadCount,
+          squadCount: outcome.squadCount,
+          squadLimit: 25,
+          overseasCount: outcome.overseasCount,
+          overseasLimit: 8,
+          teamId: outcome.teamId,
+          teamName: outcome.teamName,
+          teamShortName: outcome.shortName,
+          teamLogoUrl: outcome.logoUrl,
+          remainingPurseCr: outcome.remainingPurse,
+          message: `${tb.playerName} awarded to ${teamLabel} in Tie-Breaker Round ${tb.round} (${outcome.amountCr} Cr). Remaining purse: ${outcome.remainingPurse} Cr.`,
+          createdAt: now,
+        });
+        setStatusMsg(
+          `Tie-Breaker resolved: ${tb.playerName} sold to ${teamLabel} for ${outcome.amountCr} Cr.`
+        );
+      }
+    } finally {
+      resolvingTieGuardRef.current.delete(guardKey);
+      setResolvingTieId((prev) => (prev === tb.playerId ? null : prev));
+    }
+  };
+
+  useEffect(() => {
+    if (nowTs === null || unsoldTiebreakers.length === 0) return;
+    for (const tb of unsoldTiebreakers) {
+      if (tb.status === "active" && tb.endsAt > 0 && nowTs >= tb.endsAt) {
+        void resolveTiebreakerRound(tb);
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [nowTs, unsoldTiebreakers]);
 
   const handleTeamLogoUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -873,15 +1258,40 @@ export default function AdminPage() {
 
   const deleteTeam = async (team: TeamWithBrand) => {
     const confirmed = window.confirm(
-      `Delete team "${team.name}"? This will permanently remove the team and its login access.`
+      `Delete team "${team.name}"? This will permanently remove the team, its login access, Playing 11, and auction submission.`
     );
     if (!confirmed) return;
 
-    await deleteDoc(doc(db, "teams", team.id));
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "teams", team.id));
+    batch.delete(doc(db, "auctionSubmissions", team.id));
+    batch.delete(doc(db, "playing11", team.id));
+
+    if (settings.winnerTeamId === team.id) {
+      batch.set(
+        doc(db, "settings", "global"),
+        { winnerTeamId: "", winnerTeamName: "" },
+        { merge: true }
+      );
+    }
+    if (settings.selectedPlaying11TeamId === team.id) {
+      batch.set(
+        doc(db, "settings", "global"),
+        { selectedPlaying11TeamId: "", selectedPlaying11TeamName: "" },
+        { merge: true }
+      );
+    }
+
+    await batch.commit();
     if (editingTeamId === team.id) {
       setEditingTeamId(null);
     }
-    setStatusMsg(`Deleted team "${team.name}".`);
+    if (p11FilterTeamId === team.id) {
+      setP11FilterTeamId("ALL");
+    }
+    setStatusMsg(
+      `Deleted team "${team.name}" and cleaned up related records.`
+    );
   };
 
   const editTeamPurse = async (team: TeamWithBrand) => {
@@ -900,12 +1310,325 @@ export default function AdminPage() {
     setStatusMsg(`Updated total purse for ${team.name} to ${newTotal} Cr.`);
   };
 
+  // --- UNSOLD PLAYERS WINDOW ACTIONS ---
+  const addUnsoldPlayer = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setStatusMsg("");
+    const basePrice = parseFloat(unsoldBasePrice);
+    if (!unsoldName.trim() || isNaN(basePrice) || basePrice < 0) {
+      setStatusMsg("Enter a valid unsold player name and base price (Cr).");
+      return;
+    }
+
+    const overseas = isOverseasCountry(unsoldCountry);
+    await addDoc(collection(db, "unsoldPlayers"), {
+      name: unsoldName.trim(),
+      role: unsoldRole,
+      country: unsoldCountry,
+      isOverseas: overseas,
+      basePriceCr: basePrice,
+      status: "unsold",
+      createdAt: Date.now(),
+    });
+
+    setUnsoldName("");
+    setUnsoldBasePrice("1");
+    setStatusMsg(
+      `Added unsold player "${unsoldName.trim()}" with base price ${basePrice} Cr.`
+    );
+  };
+
+  const deleteUnsoldPlayer = async (player: UnsoldPlayerRecord) => {
+    const ok = window.confirm(
+      `Delete unsold player "${player.name}" and any pending bid requests for this player?`
+    );
+    if (!ok) return;
+
+    const batch = writeBatch(db);
+    batch.delete(doc(db, "unsoldPlayers", player.id));
+    batch.delete(doc(db, "unsoldTiebreakers", player.id));
+    for (const req of unsoldRequests) {
+      if (req.playerId === player.id) {
+        batch.delete(doc(db, "unsoldRequests", req.id));
+      }
+    }
+    await batch.commit();
+    setStatusMsg(`Deleted unsold player "${player.name}".`);
+  };
+
+  const toggleUnsoldWindow = async (open: boolean) => {
+    const now = Date.now();
+    await saveSettings({
+      unsoldWindowOpen: open,
+      unsoldWindowUpdatedAt: now,
+    });
+
+    if (open) {
+      await setDoc(doc(db, "notices", "unsold_window_notice"), {
+        kind: "standard",
+        category: "Unsold Window",
+        title: "Unsold Players Request Window — OPEN",
+        scheduleText: formatDateTime(new Date(now).toISOString()),
+        linkUrl: settings.auctionLink || "",
+        imageUrl: "",
+        message:
+          "Unsold Players request window is now OPEN. Team owners can submit bid requests (in Cr) for unsold players. Highest bidder wins when Admin closes the window.",
+        createdAt: now,
+      });
+      setStatusMsg(
+        "Unsold Players request window is now OPEN for all team owners."
+      );
+    } else {
+      await deleteDoc(doc(db, "notices", "unsold_window_notice")).catch(
+        () => {}
+      );
+      setStatusMsg("Unsold Players request window is now CLOSED.");
+    }
+  };
+
+  const stopAndFinalizeUnsoldWindow = async () => {
+    const pendingPlayers = unsoldPlayers.filter((p) => p.status === "unsold");
+    if (pendingPlayers.length === 0 && !isUnsoldWindowOpen) {
+      setStatusMsg("No unsold players to finalize.");
+      return;
+    }
+
+    const ok = window.confirm(
+      "Stop Unsold Requests and award each unsold player to the HIGHEST bidder? Tied highest bids will automatically start a 15-second Tie-Breaker shootout."
+    );
+    if (!ok) return;
+
+    setIsFinalizingUnsold(true);
+    setStatusMsg("");
+    const now = Date.now();
+    const awardedSummary: string[] = [];
+    const tieSummary: string[] = [];
+    const skippedSummary: string[] = [];
+
+    try {
+      await saveSettings({
+        unsoldWindowOpen: false,
+        unsoldWindowUpdatedAt: now,
+      });
+      await deleteDoc(doc(db, "notices", "unsold_window_notice")).catch(
+        () => {}
+      );
+
+      for (const player of pendingPlayers) {
+        const bidsForPlayer = unsoldRequests
+          .filter((r) => r.playerId === player.id)
+          .sort((a, b) => b.bidAmountCr - a.bidAmountCr);
+
+        if (bidsForPlayer.length === 0) {
+          continue;
+        }
+
+        const topBidAmount = bidsForPlayer[0].bidAmountCr;
+        const tiedTopBids = bidsForPlayer.filter(
+          (b) => b.bidAmountCr === topBidAmount
+        );
+
+        if (tiedTopBids.length > 1) {
+          const contenderTeams = tiedTopBids.map((b) => {
+            const teamObj = teams.find((t) => t.id === b.teamId);
+            return {
+              teamId: b.teamId,
+              teamName: teamObj?.name || b.teamName,
+              teamShortName: teamObj?.shortName || b.teamShortName || "",
+            };
+          });
+
+          await setDoc(doc(db, "unsoldTiebreakers", player.id), {
+            playerId: player.id,
+            playerName: player.name,
+            role: player.role,
+            country: player.country,
+            isOverseas: player.isOverseas,
+            basePriceCr: player.basePriceCr,
+            tiedAmountCr: topBidAmount,
+            contenderTeamIds: contenderTeams.map((c) => c.teamId),
+            contenderTeams,
+            round: 1,
+            status: "active",
+            startedAt: now,
+            endsAt: now + TIEBREAKER_DURATION_MS,
+            bids: {},
+          });
+
+          tieSummary.push(
+            `${player.name} (${contenderTeams
+              .map((c) => c.teamShortName || c.teamName)
+              .join(" vs ")} · 15s Round 1)`
+          );
+          continue;
+        }
+
+        let awarded = false;
+
+        for (let i = 0; i < bidsForPlayer.length; i++) {
+          const bid = bidsForPlayer[i];
+          const teamRef = doc(db, "teams", bid.teamId);
+          const playerRef = doc(db, "unsoldPlayers", player.id);
+
+          try {
+            const result = await runTransaction(db, async (tx) => {
+              const teamSnap = await tx.get(teamRef);
+              const playerSnap = await tx.get(playerRef);
+              if (!teamSnap.exists() || !playerSnap.exists()) {
+                return { ok: false, reason: "missing" as const };
+              }
+
+              const currentPlayerStatus = playerSnap.data().status;
+              if (currentPlayerStatus === "sold") {
+                return { ok: false, reason: "already_sold" as const };
+              }
+
+              const teamData = teamSnap.data() as TeamWithBrand;
+              const currentPlayers = Array.isArray(teamData.players)
+                ? teamData.players
+                : [];
+              const currentPurse = Number(teamData.remainingPurse ?? 0);
+              const totalPurse = Number(teamData.totalPurse ?? 200);
+              const currentOverseas = currentPlayers.filter(
+                (pl) => pl.isOverseas
+              ).length;
+
+              if (currentPlayers.length >= 25) {
+                return { ok: false, reason: "squad_full" as const };
+              }
+              if (player.isOverseas && currentOverseas >= 8) {
+                return { ok: false, reason: "overseas_full" as const };
+              }
+              if (bid.bidAmountCr < player.basePriceCr) {
+                return { ok: false, reason: "below_base" as const };
+              }
+              if (bid.bidAmountCr > currentPurse) {
+                return { ok: false, reason: "low_purse" as const };
+              }
+
+              const newPlayerEntry: Player = {
+                id: `unsold_${player.id}_${now}`,
+                name: player.name,
+                role: player.role,
+                country: player.country,
+                isOverseas: player.isOverseas,
+                priceCr: bid.bidAmountCr,
+                addedAt: now,
+              };
+
+              const updatedPlayers = [...currentPlayers, newPlayerEntry];
+              const nextPurse = +(currentPurse - bid.bidAmountCr).toFixed(2);
+
+              tx.update(teamRef, {
+                players: updatedPlayers,
+                remainingPurse: nextPurse,
+                totalPurse,
+              });
+
+              tx.update(playerRef, {
+                status: "sold",
+                soldToTeamId: bid.teamId,
+                soldToTeamName: teamData.name || bid.teamName,
+                soldToTeamShortName: teamData.shortName || "",
+                soldPriceCr: bid.bidAmountCr,
+                soldAt: now,
+              });
+
+              return {
+                ok: true as const,
+                teamName: teamData.name || bid.teamName,
+                shortName: teamData.shortName || "",
+                logoUrl: teamData.logoUrl || "",
+                squadCount: updatedPlayers.length,
+                overseasCount: updatedPlayers.filter((pl) => pl.isOverseas)
+                  .length,
+                remainingPurse: nextPurse,
+              };
+            });
+
+            if (result.ok) {
+              awarded = true;
+              awardedSummary.push(
+                `${player.name} → ${result.teamName} (${bid.bidAmountCr} Cr)`
+              );
+
+              for (const b of bidsForPlayer) {
+                await updateDoc(doc(db, "unsoldRequests", b.id), {
+                  status: b.id === bid.id ? "won" : "lost",
+                }).catch(() => {});
+              }
+
+              const teamLabel = result.shortName
+                ? `${result.teamName} (${result.shortName})`
+                : result.teamName;
+              await setDoc(doc(db, "notices", `unsold_sold_${player.id}`), {
+                kind: "sold_player",
+                category: "Sold Out",
+                title: `UNSOLD SOLD · ${player.name} → ${teamLabel}`,
+                scheduleText: formatDateTime(new Date(now).toISOString()),
+                linkUrl: settings.auctionLink || "",
+                imageUrl: "",
+                playerName: player.name,
+                playerRole: player.role,
+                playerCountry: player.country,
+                isOverseas: player.isOverseas,
+                soldPriceCr: bid.bidAmountCr,
+                squadNumber: result.squadCount,
+                squadCount: result.squadCount,
+                squadLimit: 25,
+                overseasCount: result.overseasCount,
+                overseasLimit: 8,
+                teamId: bid.teamId,
+                teamName: result.teamName,
+                teamShortName: result.shortName,
+                teamLogoUrl: result.logoUrl,
+                remainingPurseCr: result.remainingPurse,
+                message: `${player.name} awarded to ${teamLabel} as highest unsold bid (${bid.bidAmountCr} Cr). Remaining purse: ${result.remainingPurse} Cr.`,
+                createdAt: now,
+              });
+              break;
+            }
+          } catch {
+            // Try next highest bidder if this transaction failed
+          }
+        }
+
+        if (!awarded) {
+          skippedSummary.push(player.name);
+        }
+      }
+
+      const msgParts: string[] = [];
+      if (awardedSummary.length > 0) {
+        msgParts.push(`Awarded: ${awardedSummary.join(", ")}.`);
+      }
+      if (tieSummary.length > 0) {
+        msgParts.push(`15s Tie-Breaker started: ${tieSummary.join(", ")}.`);
+      }
+      if (skippedSummary.length > 0) {
+        msgParts.push(
+          `Could not award (purse/squad limits): ${skippedSummary.join(", ")}.`
+        );
+      }
+      if (msgParts.length === 0) {
+        msgParts.push("Unsold window closed. No bids were awarded.");
+      }
+      setStatusMsg(msgParts.join(" "));
+    } finally {
+      setIsFinalizingUnsold(false);
+    }
+  };
+
   const applyAuctionTypeAndNotify = async () => {
     setStatusMsg("");
     if (phaseLive) {
       setStatusMsg(
         `${activeMeta.label} is currently LIVE. Stop or wait for the timer to end before changing schedule or restarting.`
       );
+      return;
+    }
+    if (!pendingAuctionType) {
+      setStatusMsg("Please select Super Mega, Mini, or Mega Auction first.");
       return;
     }
     setIsApplyingMode(true);
@@ -970,6 +1693,8 @@ export default function AdminPage() {
         );
 
         await batch.commit();
+        hasManuallyPickedTypeRef.current = false;
+        setPendingAuctionType(null);
         setStatusMsg(
           "Super Mega Auction applied: all teams reset to 0 players and 200 Cr."
         );
@@ -1067,7 +1792,7 @@ export default function AdminPage() {
 
     const settledPurseByTeam = new Map<string, number>();
 
-    for (const sub of auctionSubmissions) {
+    for (const sub of validAuctionSubmissions) {
       const team = teams.find((t) => t.id === sub.teamId);
       let settledPurse = sub.remainingPurseAfter;
       if (!sub.purseSettled && sub.refundedCr > 0 && team) {
@@ -1094,7 +1819,7 @@ export default function AdminPage() {
       );
     }
 
-    if (auctionSubmissions.length > 0) {
+    if (validAuctionSubmissions.length > 0) {
       const mode: "mini" | "mega" =
         activeAuctionType === "mega" ? "mega" : "mini";
       const sessionKey = `${mode}_${settings.auctionPhaseStartIso || now}_${now}`;
@@ -1107,7 +1832,7 @@ export default function AdminPage() {
         startIso: settings.auctionPhaseStartIso || "",
         endIso: settings.auctionPhaseEndIso || new Date(now).toISOString(),
         endedAt: now,
-        teams: buildSnapshotTeams(auctionSubmissions, settledPurseByTeam),
+        teams: buildSnapshotTeams(validAuctionSubmissions, settledPurseByTeam),
       });
     }
 
@@ -1115,6 +1840,37 @@ export default function AdminPage() {
     setStatusMsg(
       "Auction phase stopped. Notice removed automatically and session saved to History."
     );
+  };
+
+  const clearAuctionPhaseData = async () => {
+    const ok = window.confirm(
+      "Clear the old auction window dates and all current auction submissions?"
+    );
+    if (!ok) return;
+
+    const batch = writeBatch(db);
+    for (const sub of auctionSubmissions) {
+      batch.delete(doc(db, "auctionSubmissions", sub.teamId));
+    }
+    queueAuctionCycleNoticeDeletes(batch, settings.auctionPhaseNoticeId);
+    batch.set(
+      doc(db, "settings", "global"),
+      {
+        auctionPhaseActive: false,
+        auctionPhaseStopped: false,
+        auctionPhaseStartIso: "",
+        auctionPhaseEndIso: "",
+        auctionPhaseNoticeId: "",
+        auctionPhaseAutoCleanedEndIso: "",
+      },
+      { merge: true }
+    );
+    await batch.commit();
+    setPhaseStartIso("");
+    setPhaseEndIso("");
+    hasManuallyPickedTypeRef.current = false;
+    setPendingAuctionType(null);
+    setStatusMsg("Cleared old auction window and submissions.");
   };
 
   const deleteHistorySession = async (sessionId: string) => {
@@ -1145,6 +1901,12 @@ export default function AdminPage() {
         selectedPlaying11TeamName: "",
       });
     }
+    if (settings.winnerTeamId === sub.teamId) {
+      await saveSettings({
+        winnerTeamId: "",
+        winnerTeamName: "",
+      });
+    }
     if (p11FilterTeamId === sub.teamId) {
       setP11FilterTeamId("ALL");
     }
@@ -1163,10 +1925,12 @@ export default function AdminPage() {
     }
     await batch.commit();
     setP11FilterTeamId("ALL");
-    if (settings.selectedPlaying11TeamId) {
+    if (settings.selectedPlaying11TeamId || settings.winnerTeamId) {
       await saveSettings({
         selectedPlaying11TeamId: "",
         selectedPlaying11TeamName: "",
+        winnerTeamId: "",
+        winnerTeamName: "",
       });
     }
     setStatusMsg("Cleared all Current Window Playing 11 submissions.");
@@ -1743,6 +2507,27 @@ export default function AdminPage() {
       : statsTeam.players.filter((p) => p.role === roleFilter)
     : [];
 
+  const filteredUnsoldPlayers = unsoldPlayers.filter((p) => {
+    const matchesStatus = unsoldFilter === "ALL" || p.status === unsoldFilter;
+    const matchesRole =
+      unsoldRoleFilter === "ALL" || p.role === unsoldRoleFilter;
+    return matchesStatus && matchesRole;
+  });
+
+  const activeTiebreakers = unsoldTiebreakers.filter(
+    (tb) => tb.status === "active"
+  );
+
+  const unsoldPendingCount = unsoldPlayers.filter(
+    (p) => p.status === "unsold"
+  ).length;
+  const unsoldSoldCount = unsoldPlayers.filter(
+    (p) => p.status === "sold"
+  ).length;
+  const unsoldOverseasCount = unsoldPlayers.filter(
+    (p) => p.status === "unsold" && p.isOverseas
+  ).length;
+
   const tradingStatus = !isTradeActive
     ? "Draft"
     : tradeExpired
@@ -2095,6 +2880,15 @@ export default function AdminPage() {
                   Stop Window
                 </button>
               )}
+              {hasPhaseWindow && !phaseLive && (
+                <button
+                  type="button"
+                  onClick={clearAuctionPhaseData}
+                  className="px-3.5 h-8 rounded-lg text-[11px] font-bold uppercase tracking-wider border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 transition"
+                >
+                  Clear Window
+                </button>
+              )}
             </div>
           </div>
 
@@ -2109,7 +2903,12 @@ export default function AdminPage() {
                       key={typeKey}
                       type="button"
                       disabled={phaseLive}
-                      onClick={() => setPendingAuctionType(typeKey)}
+                      onClick={() => {
+                        hasManuallyPickedTypeRef.current = true;
+                        setPendingAuctionType((prev) =>
+                          prev === typeKey ? null : typeKey
+                        );
+                      }}
                       className={`rounded-xl border p-4 text-left transition ${
                         selected
                           ? "bg-[#F3F8F5] border-[#2E6F40] ring-1 ring-[#2E6F40]/25"
@@ -2176,7 +2975,7 @@ export default function AdminPage() {
                 <div className="text-xs text-slate-500">
                   Submissions received:{" "}
                   <strong className="text-[#0F1F35]">
-                    {auctionSubmissions.length} / {teams.length}
+                    {validAuctionSubmissions.length} / {teams.length}
                   </strong>{" "}
                   teams · Saved Sessions:{" "}
                   <strong className="text-[#2E6F40]">
@@ -2206,7 +3005,7 @@ export default function AdminPage() {
 
                 <button
                   type="button"
-                  disabled={isApplyingMode || phaseLive}
+                  disabled={isApplyingMode || phaseLive || !pendingAuctionType}
                   onClick={applyAuctionTypeAndNotify}
                   className="h-10 px-6 rounded-xl bg-[#2E6F40] hover:bg-[#255a34] disabled:bg-slate-300 disabled:text-slate-500 disabled:cursor-not-allowed text-white text-xs font-bold uppercase tracking-wider transition shrink-0"
                 >
@@ -2214,6 +3013,8 @@ export default function AdminPage() {
                     ? "Timer Live (Stop to Restart)"
                     : isApplyingMode
                     ? "Applying..."
+                    : !pendingAuctionType
+                    ? "Select Auction Type"
                     : pendingAuctionType === "super_mega"
                     ? "Reset All Teams (0 Players / 200 Cr)"
                     : "Announce & Start Timer"}
@@ -2221,7 +3022,7 @@ export default function AdminPage() {
               </div>
             </div>
 
-            {auctionSubmissions.length > 0 && !phaseEndedOrStopped && (
+            {validAuctionSubmissions.length > 0 && !phaseEndedOrStopped && (
               <div className="pt-4 border-t border-slate-200 space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="text-xs font-bold uppercase tracking-wider text-[#0F1F35]">
@@ -2232,7 +3033,7 @@ export default function AdminPage() {
                   </span>
                 </div>
                 <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
-                  {auctionSubmissions.map((sub) => (
+                  {validAuctionSubmissions.map((sub) => (
                     <div
                       key={sub.teamId}
                       className="rounded-xl border border-slate-200 bg-[#F8FAF9] px-4 py-3 flex items-center justify-between gap-2 text-xs"
@@ -2436,42 +3237,84 @@ export default function AdminPage() {
           </div>
         </section>
 
+        {/* Top Dashboard Stats */}
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 sm:gap-5">
-          {[
-            { label: "Teams", value: teams.length },
-            { label: "Players Sold", value: totalPlayersSold },
-            {
-              label: "Playing 11 Sent",
-              value: `${submissions.length} / ${teams.length}`,
-            },
-          ].map((stat) => (
+          <div className="bg-white border border-slate-200 rounded-2xl px-6 py-4 shadow-[0_4px_20px_rgba(15,31,53,0.03)]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Teams
+            </div>
             <div
-              key={stat.label}
-              className="bg-white border border-slate-200 rounded-2xl px-6 py-4 shadow-[0_4px_20px_rgba(15,31,53,0.03)]"
+              className={`${oswald.className} text-2xl lg:text-3xl font-bold text-[#0F1F35] mt-1 truncate`}
             >
-              <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
-                {stat.label}
-              </div>
-              <div
-                className={`${oswald.className} text-2xl lg:text-3xl font-bold text-[#0F1F35] mt-1 truncate`}
+              {teams.length}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl px-6 py-4 shadow-[0_4px_20px_rgba(15,31,53,0.03)]">
+            <div className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+              Players Sold
+            </div>
+            <div
+              className={`${oswald.className} text-2xl lg:text-3xl font-bold text-[#0F1F35] mt-1 truncate`}
+            >
+              {totalPlayersSold}
+            </div>
+          </div>
+
+          <div className="bg-white border border-slate-200 rounded-2xl px-6 py-4 shadow-[0_4px_20px_rgba(15,31,53,0.03)]">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-bold uppercase tracking-wider text-slate-500">
+                Unsold Pool
+              </span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase ${
+                  isUnsoldWindowOpen
+                    ? "bg-[#F3F8F5] text-[#2E6F40] border border-[#2E6F40]/30"
+                    : "bg-slate-100 text-slate-500"
+                }`}
               >
-                {stat.value}
+                {isUnsoldWindowOpen ? "Open" : "Closed"}
+              </span>
+            </div>
+            <div className="flex items-center gap-4 mt-1.5 flex-wrap">
+              <div className="flex items-baseline gap-1.5">
+                <span
+                  className={`${oswald.className} text-2xl lg:text-3xl font-bold text-amber-600 tabular-nums`}
+                >
+                  {unsoldPendingCount}
+                </span>
+                <span className="text-[11px] font-bold uppercase text-slate-500">
+                  Unsold
+                </span>
+              </div>
+              <span className="h-5 w-px bg-slate-200" />
+              <div className="flex items-baseline gap-1.5">
+                <span
+                  className={`${oswald.className} text-2xl lg:text-3xl font-bold text-[#2E6F40] tabular-nums`}
+                >
+                  {unsoldSoldCount}
+                </span>
+                <span className="text-[11px] font-bold uppercase text-slate-500">
+                  Sold Out
+                </span>
               </div>
             </div>
-          ))}
+          </div>
         </div>
 
+        {/* Navigation Bar (Unsold Players placed right after 02 Add Player) */}
         <nav
           aria-label="Admin sections"
-          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5 w-full shrink-0"
+          className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-2.5 w-full shrink-0"
         >
           {(
             [
               { id: "teams", code: "01", label: "Teams & Purses" },
               { id: "players", code: "02", label: "Add Player" },
-              { id: "trading", code: "03", label: "Trading Window" },
-              { id: "playing11", code: "04", label: "Playing 11" },
-              { id: "notices", code: "05", label: "Notice Board" },
+              { id: "unsold", code: "03", label: "Unsold Players" },
+              { id: "trading", code: "04", label: "Trading Window" },
+              { id: "playing11", code: "05", label: "Playing 11" },
+              { id: "notices", code: "06", label: "Notice Board" },
             ] as const
           ).map((item) => {
             const active = tab === item.id;
@@ -3392,7 +4235,585 @@ export default function AdminPage() {
             </div>
           )}
 
-          {/* 03: TRADING WINDOW */}
+          {/* 03: UNSOLD PLAYERS */}
+          {tab === "unsold" && (
+            <div className="space-y-6 min-h-[540px]">
+              {/* Live 15s Tie-Breaker Shootouts */}
+              {activeTiebreakers.length > 0 && (
+                <div className="space-y-3">
+                  {activeTiebreakers.map((tb) => {
+                    const secsLeft = Math.max(
+                      0,
+                      Math.ceil((tb.endsAt - (nowTs ?? Date.now())) / 1000)
+                    );
+                    const submittedBids = Object.values(tb.bids || {}).sort(
+                      (a, b) => b.amountCr - a.amountCr
+                    );
+                    const leader = submittedBids[0];
+
+                    return (
+                      <div
+                        key={tb.playerId}
+                        className="rounded-2xl border-2 border-amber-400 bg-white overflow-hidden shadow-[0_10px_28px_rgba(217,119,6,0.12)]"
+                      >
+                        <div className="px-5 py-3.5 bg-[#0F1F35] text-white flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-2.5 flex-wrap">
+                            <span className="px-2.5 py-0.5 rounded bg-amber-500 text-[#0F1F35] text-[10px] font-bold uppercase tracking-wider">
+                              Live Tie-Breaker · Round {tb.round}
+                            </span>
+                            <h3
+                              className={`${oswald.className} text-xl font-bold uppercase tracking-wide`}
+                            >
+                              {tb.playerName} (Tied at {tb.tiedAmountCr} Cr)
+                            </h3>
+                          </div>
+
+                          <div className="flex items-center gap-3">
+                            <span
+                              className={`${oswald.className} text-2xl font-bold text-amber-300 tabular-nums`}
+                            >
+                              {secsLeft}s Left
+                            </span>
+                            <button
+                              type="button"
+                              disabled={resolvingTieId === tb.playerId}
+                              onClick={() => resolveTiebreakerRound(tb)}
+                              className="h-9 px-4 rounded-xl bg-[#2E6F40] hover:bg-[#255a34] disabled:opacity-60 text-white text-xs font-bold uppercase tracking-wider transition"
+                            >
+                              {resolvingTieId === tb.playerId
+                                ? "Confirming..."
+                                : "Confirm Winner Now"}
+                            </button>
+                          </div>
+                        </div>
+
+                        <div className="p-4 sm:p-5 bg-amber-50/50 space-y-3">
+                          <div className="grid sm:grid-cols-2 lg:grid-cols-3 gap-2.5">
+                            {tb.contenderTeams.map((c) => {
+                              const b = tb.bids?.[c.teamId];
+                              return (
+                                <div
+                                  key={c.teamId}
+                                  className="rounded-xl border border-amber-200 bg-white px-4 py-3 flex items-center justify-between gap-2 text-xs"
+                                >
+                                  <span className="font-bold text-[#0F1F35] truncate">
+                                    {c.teamName}
+                                    {c.teamShortName
+                                      ? ` (${c.teamShortName})`
+                                      : ""}
+                                  </span>
+                                  <span className="font-bold text-[#2E6F40] tabular-nums shrink-0">
+                                    {b
+                                      ? `Bet ${b.amountCr} Cr`
+                                      : "Waiting..."}
+                                  </span>
+                                </div>
+                              );
+                            })}
+                          </div>
+
+                          <div className="text-xs text-slate-700 flex flex-wrap items-center justify-between gap-2">
+                            <span>
+                              {leader
+                                ? `Current highest tie-breaker bet: ${leader.teamName} (${leader.amountCr} Cr). Auto-confirms at 0s; ties repeat another 15s.`
+                                : "Waiting for tied franchises to enter their 15s tie-breaker amounts."}
+                            </span>
+                            <span className="font-semibold text-amber-800">
+                              {submittedBids.length} /{" "}
+                              {tb.contenderTeams.length} submitted
+                            </span>
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+
+              {/* Official Control Room Banner */}
+              <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-[0_4px_24px_rgba(15,31,53,0.05)]">
+                <div
+                  className={`h-1.5 w-full ${
+                    isUnsoldWindowOpen ? "bg-[#2E6F40]" : "bg-[#0F1F35]"
+                  }`}
+                />
+                <div className="px-4 py-4 sm:px-6 sm:py-5 bg-[#0F1F35] text-white flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4">
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="text-[10px] font-bold uppercase tracking-[0.2em] text-emerald-300">
+                        Control Room · Unsold Auction
+                      </span>
+                      <span
+                        className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider border ${
+                          isUnsoldWindowOpen
+                            ? "bg-[#2E6F40]/30 border-emerald-400/50 text-emerald-200"
+                            : "bg-white/10 border-white/20 text-slate-200"
+                        }`}
+                      >
+                        <span
+                          className={`w-1.5 h-1.5 rounded-full ${
+                            isUnsoldWindowOpen
+                              ? "bg-emerald-400 animate-pulse"
+                              : "bg-slate-400"
+                          }`}
+                        />
+                        {isUnsoldWindowOpen ? "LIVE · ACCEPTING BIDS" : "CLOSED"}
+                      </span>
+                    </div>
+                    <h2
+                      className={`${oswald.className} text-2xl sm:text-3xl font-bold uppercase tracking-wide leading-none`}
+                    >
+                      Unsold Players Pool
+                    </h2>
+                  </div>
+
+                  <div className="flex flex-col sm:flex-row sm:flex-wrap sm:items-center gap-2.5 w-full sm:w-auto">
+                    {!isUnsoldWindowOpen ? (
+                      <button
+                        type="button"
+                        onClick={() => toggleUnsoldWindow(true)}
+                        className="w-full sm:w-auto px-5 h-10 rounded-xl bg-[#2E6F40] hover:bg-[#255a34] text-white text-xs font-bold uppercase tracking-wider transition shadow-xs"
+                      >
+                        Open Unsold Window
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        disabled={isFinalizingUnsold}
+                        onClick={stopAndFinalizeUnsoldWindow}
+                        className="w-full sm:w-auto px-5 h-10 rounded-xl bg-red-600 hover:bg-red-700 disabled:opacity-60 text-white text-xs font-bold uppercase tracking-wider transition shadow-xs"
+                      >
+                        {isFinalizingUnsold
+                          ? "Finalizing..."
+                          : "Stop & Award Highest Bids"}
+                      </button>
+                    )}
+
+                    {!isUnsoldWindowOpen && unsoldPendingCount > 0 && (
+                      <button
+                        type="button"
+                        disabled={isFinalizingUnsold}
+                        onClick={stopAndFinalizeUnsoldWindow}
+                        className="w-full sm:w-auto px-4 h-10 rounded-xl bg-white/10 hover:bg-white/20 border border-white/20 disabled:opacity-60 text-white text-xs font-bold uppercase tracking-wider transition"
+                      >
+                        {isFinalizingUnsold
+                          ? "Finalizing..."
+                          : "Finalize Pending Bids"}
+                      </button>
+                    )}
+                  </div>
+                </div>
+
+                {/* Summary Counters */}
+                <div className="grid grid-cols-2 lg:grid-cols-4 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 bg-[#F8FAF9]">
+                  <div className="px-4 py-3.5 sm:px-6 sm:py-4">
+                    <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-500">
+                      Unsold Players
+                    </div>
+                    <div
+                      className={`${oswald.className} text-3xl font-bold text-amber-600 mt-1 tabular-nums`}
+                    >
+                      {unsoldPendingCount}
+                    </div>
+                  </div>
+                  <div className="px-4 py-3.5 sm:px-6 sm:py-4">
+                    <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-500">
+                      Sold Out Players
+                    </div>
+                    <div
+                      className={`${oswald.className} text-3xl font-bold text-[#2E6F40] mt-1 tabular-nums`}
+                    >
+                      {unsoldSoldCount}
+                    </div>
+                  </div>
+                  <div className="px-4 py-3.5 sm:px-6 sm:py-4">
+                    <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-500">
+                      Total Bid Requests
+                    </div>
+                    <div
+                      className={`${oswald.className} text-3xl font-bold text-[#0F1F35] mt-1 tabular-nums`}
+                    >
+                      {unsoldRequests.length}
+                    </div>
+                  </div>
+                  <div className="px-4 py-3.5 sm:px-6 sm:py-4">
+                    <div className="text-[10px] font-bold uppercase tracking-[0.16em] text-slate-500">
+                      Overseas Open
+                    </div>
+                    <div
+                      className={`${oswald.className} text-3xl font-bold text-[#0F1F35] mt-1 tabular-nums`}
+                    >
+                      {unsoldOverseasCount}
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid lg:grid-cols-12 gap-6 items-start">
+                {/* Left Column: Add Unsold Player Form */}
+                <form
+                  onSubmit={addUnsoldPlayer}
+                  className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-[0_4px_20px_rgba(15,31,53,0.03)] lg:sticky lg:top-24"
+                >
+                  <div className="px-5 py-4 sm:px-6 bg-[#0F1F35] text-white flex items-center justify-between gap-2">
+                    <div>
+                      <h3
+                        className={`${oswald.className} text-xl font-bold uppercase tracking-wide`}
+                      >
+                        Add Unsold Player
+                      </h3>
+                      <p className="text-[11px] text-slate-300 mt-0.5">
+                        Enter player details & base price (Cr)
+                      </p>
+                    </div>
+                    <span className="px-2.5 py-1 rounded bg-white/10 border border-white/15 text-[10px] font-bold uppercase tracking-wider text-emerald-300 shrink-0">
+                      New Entry
+                    </span>
+                  </div>
+
+                  <div className="p-4 sm:p-6 space-y-4">
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                        Player Name *
+                      </label>
+                      <input
+                        required
+                        value={unsoldName}
+                        onChange={(e) => setUnsoldName(e.target.value)}
+                        placeholder="e.g., Glenn Maxwell"
+                        className="w-full h-11 px-3.5 border border-slate-300 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E6F40]/20 focus:border-[#2E6F40]"
+                      />
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                          Role *
+                        </label>
+                        <select
+                          value={unsoldRole}
+                          onChange={(e) =>
+                            setUnsoldRole(e.target.value as PlayerRole)
+                          }
+                          className="w-full h-11 px-3 border border-slate-300 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E6F40]/20 focus:border-[#2E6F40]"
+                        >
+                          <option value="Batsman">Batsman</option>
+                          <option value="Bowler">Bowler</option>
+                          <option value="All-Rounder">All-Rounder</option>
+                          <option value="Wicketkeeper">Wicketkeeper</option>
+                        </select>
+                      </div>
+
+                      <div>
+                        <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                          Base Price (Cr) *
+                        </label>
+                        <input
+                          required
+                          type="number"
+                          step="0.01"
+                          min="0"
+                          value={unsoldBasePrice}
+                          onChange={(e) => setUnsoldBasePrice(e.target.value)}
+                          placeholder="e.g., 2.0"
+                          className="w-full h-11 px-3.5 border border-slate-300 rounded-xl text-sm font-semibold bg-white focus:outline-none focus:ring-2 focus:ring-[#2E6F40]/20 focus:border-[#2E6F40]"
+                        />
+                      </div>
+                    </div>
+
+                    <div>
+                      <label className="block text-[11px] font-bold uppercase tracking-wider text-slate-600 mb-1.5">
+                        Country *
+                      </label>
+                      <select
+                        value={unsoldCountry}
+                        onChange={(e) => setUnsoldCountry(e.target.value)}
+                        className="w-full h-11 px-3.5 border border-slate-300 rounded-xl text-sm bg-white focus:outline-none focus:ring-2 focus:ring-[#2E6F40]/20 focus:border-[#2E6F40]"
+                      >
+                        {ALL_COUNTRIES.map((c) => (
+                          <option key={c} value={c}>
+                            {c} {c !== "India" ? "(Overseas)" : "(Indian)"}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="rounded-xl bg-[#F3F8F5] border border-[#2E6F40]/20 px-4 py-3 flex items-center justify-between text-xs">
+                      <span className="font-semibold text-slate-600">
+                        Category
+                      </span>
+                      <span className="font-bold uppercase tracking-wider text-[#2E6F40]">
+                        {isOverseasCountry(unsoldCountry)
+                          ? "Overseas Player"
+                          : "Indian Player"}
+                      </span>
+                    </div>
+
+                    <button
+                      type="submit"
+                      className="w-full h-11 bg-[#2E6F40] hover:bg-[#255a34] text-white rounded-xl text-xs font-bold uppercase tracking-wider transition shadow-xs"
+                    >
+                      + Add to Unsold Pool
+                    </button>
+                  </div>
+                </form>
+
+                {/* Right Column: Unsold Players & Incoming Requests */}
+                <div className="lg:col-span-8 bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-[0_4px_20px_rgba(15,31,53,0.03)]">
+                  <div className="px-4 py-4 sm:px-6 bg-[#F3F8F5] border-b border-slate-200 space-y-3">
+                    <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                      <div>
+                        <h3
+                          className={`${oswald.className} text-xl font-bold uppercase tracking-wide text-[#0F1F35]`}
+                        >
+                          Pool Roster & Team Bid Requests
+                        </h3>
+                        <p className="text-[11px] text-slate-500 mt-0.5">
+                          Highest bidder wins automatically when you stop &
+                          finalize
+                        </p>
+                      </div>
+
+                      <div className="grid grid-cols-3 sm:inline-flex rounded-xl bg-white border border-slate-200 p-1 gap-1 w-full sm:w-auto">
+                        {(
+                          [
+                            { id: "ALL", label: `All (${unsoldPlayers.length})` },
+                            {
+                              id: "unsold",
+                              label: `Unsold (${unsoldPendingCount})`,
+                            },
+                            {
+                              id: "sold",
+                              label: `Sold Out (${unsoldSoldCount})`,
+                            },
+                          ] as const
+                        ).map((f) => (
+                          <button
+                            key={f.id}
+                            type="button"
+                            onClick={() => setUnsoldFilter(f.id)}
+                            className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-[10px] sm:text-[11px] font-bold uppercase transition truncate ${
+                              unsoldFilter === f.id
+                                ? "bg-[#2E6F40] text-white"
+                                : "text-slate-600 hover:bg-[#F8FAF9]"
+                            }`}
+                          >
+                            {f.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 overflow-x-auto pb-0.5">
+                      {(["ALL", ...ROLE_LIST] as const).map((r) => (
+                        <button
+                          key={r}
+                          type="button"
+                          onClick={() => setUnsoldRoleFilter(r)}
+                          className={`shrink-0 px-3 py-1 rounded-lg text-[10px] font-bold uppercase tracking-wider border transition ${
+                            unsoldRoleFilter === r
+                              ? "bg-[#0F1F35] border-[#0F1F35] text-white"
+                              : "bg-white border-slate-200 text-slate-600 hover:border-slate-300"
+                          }`}
+                        >
+                          {r === "ALL" ? "All Roles" : r}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="p-3.5 sm:p-5 space-y-4 bg-[#F8FAF9]">
+                    {filteredUnsoldPlayers.map((player) => {
+                      const bids = unsoldRequests
+                        .filter((r) => r.playerId === player.id)
+                        .sort((a, b) => b.bidAmountCr - a.bidAmountCr);
+                      const highestBid = bids[0];
+                      const tb = unsoldTiebreakers.find(
+                        (item) =>
+                          item.playerId === player.id && item.status === "active"
+                      );
+
+                      return (
+                        <article
+                          key={player.id}
+                          className={`rounded-2xl border overflow-hidden bg-white shadow-[0_3px_14px_rgba(15,31,53,0.03)] ${
+                            player.status === "sold"
+                              ? "border-[#2E6F40]/40"
+                              : tb
+                              ? "border-amber-400"
+                              : "border-slate-200"
+                          }`}
+                        >
+                          <div className="px-4 py-3.5 sm:px-5 sm:py-4 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                            <div className="min-w-0">
+                              <div className="flex items-center gap-2 flex-wrap">
+                                <h4
+                                  className={`${oswald.className} text-xl font-bold uppercase tracking-wide text-[#0F1F35]`}
+                                >
+                                  {player.name}
+                                </h4>
+                                <span className="px-2.5 py-0.5 rounded-md bg-[#F4F6FA] border border-[#0F1F35]/10 text-[10px] font-bold uppercase text-[#0F1F35]">
+                                  {player.role}
+                                </span>
+                                <span
+                                  className={`px-2.5 py-0.5 rounded-md text-[10px] font-bold uppercase border ${
+                                    player.isOverseas
+                                      ? "bg-amber-50 border-amber-200 text-amber-800"
+                                      : "bg-[#F3F8F5] border-[#2E6F40]/20 text-[#2E6F40]"
+                                  }`}
+                                >
+                                  {player.country} ·{" "}
+                                  {player.isOverseas ? "Overseas" : "Indian"}
+                                </span>
+                              </div>
+                              <div className="flex items-center gap-2.5 mt-1.5 text-xs text-slate-500 flex-wrap">
+                                <span>
+                                  Base Price:{" "}
+                                  <strong className="text-[#0F1F35]">
+                                    {player.basePriceCr} Cr
+                                  </strong>
+                                </span>
+                                <span>·</span>
+                                <span>
+                                  Requests:{" "}
+                                  <strong className="text-[#0F1F35]">
+                                    {bids.length}
+                                  </strong>
+                                </span>
+                                {highestBid && player.status === "unsold" && (
+                                  <>
+                                    <span>·</span>
+                                    <span className="text-[#2E6F40] font-semibold">
+                                      Leading: {highestBid.teamName} (
+                                      {highestBid.bidAmountCr} Cr)
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            </div>
+
+                            <div className="flex flex-col sm:flex-row sm:items-center gap-2 w-full sm:w-auto shrink-0">
+                              {player.status === "sold" ? (
+                                <span className="w-full sm:w-auto px-3 py-1.5 sm:py-1 rounded-xl sm:rounded-full bg-[#F3F8F5] border border-[#2E6F40]/35 text-[11px] font-bold uppercase text-[#2E6F40] text-center sm:text-left break-words">
+                                  Sold Out · {player.soldToTeamName} (
+                                  {player.soldPriceCr} Cr)
+                                </span>
+                              ) : tb ? (
+                                <span className="w-full sm:w-auto px-3 py-1.5 sm:py-1 rounded-xl sm:rounded-full bg-amber-100 border border-amber-400 text-[11px] font-bold uppercase text-amber-900 text-center sm:text-left">
+                                  Tie-Breaker R{tb.round}
+                                </span>
+                              ) : (
+                                <span className="w-full sm:w-auto px-3 py-1.5 sm:py-1 rounded-xl sm:rounded-full bg-amber-50 border border-amber-300 text-[11px] font-bold uppercase text-amber-800 text-center sm:text-left">
+                                  Unsold
+                                </span>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => deleteUnsoldPlayer(player)}
+                                className="w-full sm:w-auto px-3 h-9 sm:h-8 rounded-lg border border-red-200 bg-red-50 text-red-700 hover:bg-red-100 text-[10px] font-bold uppercase transition shrink-0"
+                              >
+                                Delete
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="px-3.5 py-3 sm:px-5 sm:py-3.5 bg-[#F8FAF9]">
+                            {bids.length > 0 ? (
+                              <div className="grid sm:grid-cols-2 gap-2.5">
+                                {bids.map((b, idx) => {
+                                  const teamObj = teams.find(
+                                    (t) => t.id === b.teamId
+                                  );
+                                  const isTop = idx === 0;
+                                  const isWinnerCard =
+                                    b.status === "won" ||
+                                    (player.status === "unsold" && isTop);
+
+                                  return (
+                                    <div
+                                      key={b.id}
+                                      className={`rounded-xl border px-3.5 py-3 sm:px-4 flex items-center justify-between gap-3 text-xs min-w-0 ${
+                                        isWinnerCard
+                                          ? "bg-[#F3F8F5] border-[#2E6F40]"
+                                          : "bg-white border-slate-200"
+                                      }`}
+                                    >
+                                      <div className="flex items-center gap-2.5 min-w-0">
+                                        <div className="w-8 h-8 rounded-full bg-[#0F1F35] text-white flex items-center justify-center shrink-0 overflow-hidden">
+                                          {teamObj?.logoUrl ? (
+                                            <img
+                                              src={teamObj.logoUrl}
+                                              alt={b.teamName}
+                                              className="w-full h-full object-cover"
+                                            />
+                                          ) : (
+                                            <span
+                                              className={`${oswald.className} text-[10px] font-bold`}
+                                            >
+                                              {getTeamInitials(
+                                                teamObj?.name || b.teamName,
+                                                teamObj?.shortName ||
+                                                  b.teamShortName
+                                              )}
+                                            </span>
+                                          )}
+                                        </div>
+                                        <div className="min-w-0">
+                                          <div className="font-bold text-[#0F1F35] truncate">
+                                            {teamObj?.name || b.teamName}
+                                          </div>
+                                          <div className="text-[10px] text-slate-500 truncate">
+                                            {b.status === "won"
+                                              ? "Winner · Purse Deducted"
+                                              : player.status === "unsold" &&
+                                                isTop
+                                              ? "Highest Bid Leader"
+                                              : b.status === "lost"
+                                              ? "Outbid"
+                                              : "Pending Request"}
+                                          </div>
+                                        </div>
+                                      </div>
+                                      <span
+                                        className={`${oswald.className} text-lg font-bold text-[#2E6F40] shrink-0 tabular-nums whitespace-nowrap`}
+                                      >
+                                        {b.bidAmountCr} Cr
+                                      </span>
+                                    </div>
+                                  );
+                                })}
+                              </div>
+                            ) : (
+                              <p className="text-xs text-slate-400">
+                                No team bid requests submitted for this player
+                                yet.
+                              </p>
+                            )}
+                          </div>
+                        </article>
+                      );
+                    })}
+
+                    {filteredUnsoldPlayers.length === 0 && (
+                      <div className="py-16 text-center border-2 border-dashed border-slate-200 rounded-2xl bg-white">
+                        <p
+                          className={`${oswald.className} text-lg font-bold uppercase tracking-wide text-slate-500`}
+                        >
+                          No Unsold Players Found
+                        </p>
+                        <p className="text-xs text-slate-400 mt-1">
+                          Add unsold players using the form on the left to build
+                          your pool.
+                        </p>
+                      </div>
+                    )}
+                  </div>
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* 04: TRADING WINDOW */}
           {tab === "trading" && (
             <div className="space-y-6 min-h-[540px]">
               <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-[0_4px_24px_rgba(15,31,53,0.04)]">
@@ -3717,7 +5138,7 @@ export default function AdminPage() {
             </div>
           )}
 
-          {/* 04: PLAYING 11 & WINNER (+ Session-Wise History) */}
+          {/* 05: PLAYING 11 & WINNER (+ Session-Wise History) */}
           {tab === "playing11" && (
             <div className="space-y-6 min-h-[540px]">
               <div className="bg-white border border-slate-200 rounded-2xl overflow-hidden shadow-[0_4px_24px_rgba(15,31,53,0.04)]">
@@ -4167,7 +5588,7 @@ export default function AdminPage() {
             </div>
           )}
 
-          {/* 05: NOTICE BOARD */}
+          {/* 06: NOTICE BOARD */}
           {tab === "notices" && (
             <div className="space-y-6 min-h-[540px]">
               <div className="bg-white border border-slate-200 rounded-2xl p-5 lg:p-6 shadow-[0_4px_20px_rgba(15,31,53,0.03)]">
